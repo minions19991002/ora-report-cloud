@@ -21,6 +21,7 @@ class ProductNameNormalizationTest(unittest.TestCase):
             report.canonical_package("【当季新品】双杯尝鲜套餐10"),
             "【当季新品】双杯尝鲜套餐10",
         )
+        self.assertEqual(report.canonical_package("双 大 杯 美式组合"), "双大杯美式组合")
 
     def test_current_platforms_and_previous_period_share_clean_name(self):
         period = "2026-06-15"
@@ -30,13 +31,13 @@ class ProductNameNormalizationTest(unittest.TestCase):
                 "quantity": [4], "gross_amount": [100],
             }),
             "美团商品数据.xlsx": pd.DataFrame({
-                "日期": [period, period],
-                "商品名": ["【当季新品】 双杯尝鲜套餐 1", "【当季新品】双杯尝鲜套餐"],
-                "商品销量": [2, 3], "商品销售额": [60, 90],
+                "日期": [period, period, period],
+                "商品名": ["【当季新品】 双杯尝鲜套餐 1", "【当季新品】双杯尝鲜套餐", "双 大 杯 美式组合"],
+                "商品销量": [2, 3, 2], "商品销售额": [60, 90, 50],
             }),
             "饿了么商品数据.xlsx": pd.DataFrame({
-                "日期": [period], "商品名称": ["【当季新品】双杯 尝鲜套餐1"],
-                "销量": [4], "销售额": [120],
+                "日期": [period, period], "商品名称": ["【当季新品】双杯 尝鲜套餐1", "双大杯美式组合"],
+                "销量": [4, 3], "销售额": [120, 75],
             }),
         }
         previous = Workbook()
@@ -59,6 +60,7 @@ class ProductNameNormalizationTest(unittest.TestCase):
         self.assertEqual([(item["name"], item["qty"]) for item in singles], [("冰美式", 4)])
         target = "【当季新品】双杯尝鲜套餐"
         self.assertEqual([(item["name"], item["qty"]) for item in packages if item["name"] == target], [(target, 9)])
+        self.assertEqual([(item["name"], item["qty"]) for item in packages if item["name"] == "双大杯美式组合"], [("双大杯美式组合", 5)])
         self.assertEqual(prev_single["冰美式"], 5)
         self.assertEqual(prev_package[target], 10)
         self.assertTrue(all(not any(char.isspace() for char in item["name"]) for item in singles + packages))
