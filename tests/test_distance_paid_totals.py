@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server" / "engine"
 import build_ora_report as report
 
 
-def sample_sheet():
+def sample_sheet(with_totals=True):
     book = Workbook()
     ws = book.active
     ws.title = "订单距离及实付区间"
@@ -26,8 +26,9 @@ def sample_sheet():
             ws.cell(row, 2, code)
             ws.cell(row, 13, code)
             ws.cell(row, 24, code)
-        for col in (1, 13, 24):
-            ws.cell(total_row, col, "总计")
+        if with_totals:
+            for col in (1, 13, 24):
+                ws.cell(total_row, col, "总计")
     return book
 
 
@@ -93,6 +94,35 @@ class DistancePaidTotalsTest(unittest.TestCase):
             self.assertAlmostEqual(without_prior.cell(row, 3).value, 0.62)
             self.assertIsNone(without_prior.cell(row, 4).value)
             self.assertIsNone(without_prior.cell(row, 5).value)
+
+    def test_missing_template_total_rows_are_created_before_calculation(self):
+        current = sample_sheet(with_totals=False)
+        previous = sample_sheet(with_totals=False)
+        for book in (previous, current):
+            ws = book["订单距离及实付区间"]
+            report.ensure_titled_total_row(ws, "订单距离分布")
+            report.ensure_titled_total_row(ws, "实付区间订单占比")
+        previous_ws = previous["订单距离及实付区间"]
+        previous_ws["C7"] = 0.4
+        previous_ws["C13"] = 0.3
+        distance = {
+            "S1": {"total": {"total_count": 100, "0_1_count": 60}, "mt": {}, "ele": {}},
+            "S2": {"total": {"total_count": 300, "0_1_count": 180}, "mt": {}, "ele": {}},
+        }
+        paid = {
+            "S1": {"total": {"total_count": 100, "0_20_count": 20}, "mt": {}, "ele": {}},
+            "S2": {"total": {"total_count": 300, "0_20_count": 180}, "mt": {}, "ele": {}},
+        }
+        report.write_distance_and_paid(current, previous, distance, paid, self.stores)
+        report.apply_total_row_bold(current)
+        ws = current["订单距离及实付区间"]
+        for row, current_share, prior_share in ((7, 0.6, 0.4), (13, 0.5, 0.3)):
+            self.assertEqual([ws.cell(row, col).value for col in (1, 13, 24)], ["总计"] * 3)
+            self.assertAlmostEqual(ws.cell(row, 3).value, current_share)
+            self.assertAlmostEqual(ws.cell(row, 4).value, prior_share)
+            self.assertAlmostEqual(ws.cell(row, 5).value, 0.2)
+            self.assertEqual(ws.cell(row, 3).number_format, "0.0%")
+            self.assertTrue(ws.cell(row, 3).font.bold)
 
     def test_paid_order_counts_reach_dual_platform_total_row(self):
         mt = pd.DataFrame({

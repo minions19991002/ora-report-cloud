@@ -860,6 +860,34 @@ def ensure_titled_store_rows(
             ws.cell(last_row, col).border = last_border
 
 
+def ensure_titled_total_row(ws, title: str) -> None:
+    title_row = find_text_row(ws, [title], max_col=8)
+    if not title_row:
+        return
+    for row in range(title_row + 1, (ws.max_row or title_row) + 1):
+        if cell_text(ws.cell(row, 1).value) == "总计":
+            return
+        if row > title_row + 1 and any(
+            cell_text(ws.cell(row, col).value) == "实付区间订单占比" for col in range(1, 9)
+        ):
+            break
+
+    header_row = next(
+        (row for row in range(title_row + 1, min(title_row + 8, ws.max_row or title_row) + 1)
+         if cell_text(ws.cell(row, 2).value) in {"店号", "门店"}),
+        None,
+    )
+    if header_row is None:
+        return
+    last_store_row = contiguous_store_end(ws, header_row + 1, ws.max_row or header_row, 2, 1)
+    total_row = last_store_row + 1
+    if any(ws.cell(total_row, col).value is not None for col in range(1, 34)):
+        ws.insert_rows(total_row)
+    copy_row_style(ws, last_store_row, total_row, 33)
+    for col in (1, 13, 24):
+        ws.cell(total_row, col).value = "总计"
+
+
 def ensure_fixed_block_store_rows(
     ws,
     stores: list[Store],
@@ -1011,7 +1039,9 @@ def ensure_report_store_rows(wb, stores: list[Store]) -> None:
 
     dist = wb["订单距离及实付区间"]
     ensure_titled_store_rows(dist, ["订单距离分布"], stores, 5, 20, 2, 1)
+    ensure_titled_total_row(dist, "订单距离分布")
     ensure_titled_store_rows(dist, ["实付区间订单占比"], stores, 24, 39, 2, 1)
+    ensure_titled_total_row(dist, "实付区间订单占比")
 
     ensure_delivery_store_rows(wb["用户体验-配送"], stores)
 
