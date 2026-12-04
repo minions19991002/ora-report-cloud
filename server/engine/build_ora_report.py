@@ -3677,8 +3677,8 @@ def read_analysis_record(
         "exp_people": exp_people,
         "entry_rate": analysis_cell_num(sheet, traffic, traffic_cols.get("entry_rate")),
         "order_rate": analysis_cell_num(sheet, traffic, traffic_cols.get("order_rate")),
-        "exp_count": analysis_cell_num(sheet, traffic, traffic_cols.get("exp_count")),
-        "paid_exp": analysis_cell_num(sheet, promo, promo_cols.get("paid_exp")),
+        "exp_count": analysis_cell_num(sheet, traffic, traffic_cols["exp_count"]) if traffic_cols.get("exp_count") else None,
+        "paid_exp": analysis_cell_num(sheet, promo, promo_cols["paid_exp"]) if promo_cols.get("paid_exp") else None,
         "ad_spend": analysis_cell_num(sheet, promo, promo_cols.get("ad_spend")),
         "ad_visits": analysis_cell_num(sheet, promo, promo_cols.get("ad_visits")),
         "ad_roi": analysis_cell_num(sheet, promo, promo_cols.get("ad_roi")),
@@ -3853,6 +3853,9 @@ def exposure_phrase(cur: dict[str, float], prev: dict[str, float]) -> str:
     if display_delta >= -1e-9:
         return phrase
 
+    if any(record.get(key) is None for record in (cur, prev) for key in ("exp_count", "paid_exp")):
+        return phrase
+
     total_growth = record_growth(cur, prev, "exp_count")
     cur_natural = max(cur.get("exp_count", 0.0) - cur.get("paid_exp", 0.0), 0.0)
     prev_natural = max(prev.get("exp_count", 0.0) - prev.get("paid_exp", 0.0), 0.0)
@@ -3984,6 +3987,68 @@ def read_records_for_rows(sheet, schema: dict[str, dict[str, dict[str, int | Non
     return records
 
 
+def promotion_exposure_by_store(wb) -> dict[str, dict[str, dict[str, dict[str, float]]]]:
+    """Read the independent exposure counts from both periods of the promotion sheet."""
+    result: dict[str, dict[str, dict[str, dict[str, float]]]] = {
+        period: {scope: {} for scope in ("mt", "ele")} for period in ("current", "previous")
+    }
+    if PROMO_COMPARISON_SHEET not in wb:
+        return result
+    sheet = wb[PROMO_COMPARISON_SHEET]
+    for scope, title in (("mt", "美团"), ("ele", "饿了么")):
+        title_row = find_text_row(sheet, [title], max_col=1)
+        if title_row is None:
+            continue
+        header_row = next(
+            (row for row in range(title_row + 1, min(title_row + 6, sheet.max_row) + 1)
+             if cell_text(sheet.cell(row, 2).value) == "推广消耗"),
+            None,
+        )
+        if header_row is None:
+            continue
+        cols = {
+            period: {
+                key: nth_header_col(sheet, header_row, [label], occurrence, exact=True)
+                for key, label in (("exp_count", "总曝光次数"), ("paid_exp", "推广曝光次数"))
+            }
+            for period, occurrence in (("current", 1), ("previous", 2))
+        }
+        if any(not col for period_cols in cols.values() for col in period_cols.values()):
+            continue
+        for row in range(header_row + 1, sheet.max_row + 1):
+            name = cell_text(sheet.cell(row, 1).value)
+            if name == "总计" or "饿了么:" in name or "美团:" in name:
+                break
+            key = norm_store_name(name)
+            if not key:
+                continue
+            for period, period_cols in cols.items():
+                result[period][scope][key] = {
+                    field: analysis_cell_num(sheet, row, col) for field, col in period_cols.items()
+                }
+    return result
+
+
+def apply_promotion_exposure(
+    records: dict[str, dict[str, float]],
+    exposure: dict[str, dict[str, dict[str, float]]],
+    store_name: str | None = None,
+) -> None:
+    key = norm_store_name(store_name) if store_name else None
+    for scope in ("mt", "ele"):
+        values = exposure[scope].get(key) if key else None
+        if key is None:
+            values = {
+                field: sum(row[field] for row in exposure[scope].values())
+                for field in ("exp_count", "paid_exp")
+            } if exposure[scope] else None
+        if values is not None:
+            records[scope].update(values)
+    if all(records[scope].get(field) is not None for scope in ("mt", "ele") for field in ("exp_count", "paid_exp")):
+        for field in ("exp_count", "paid_exp"):
+            records["total"][field] = records["mt"][field] + records["ele"][field]
+
+
 def build_business_analysis_text(wb) -> str:
     cur_ws = wb[CURRENT_SHEET]
     prev_ws = wb["上期"]
@@ -3992,12 +4057,17 @@ def build_business_analysis_text(wb) -> str:
     cur_row_maps = analysis_row_maps(cur_ws)
     prev_row_maps = analysis_row_maps(prev_ws)
     include_daily_sales = PERIOD_DAYS != int((PREV_END - PREV_START).days) + 1
+    exposure = promotion_exposure_by_store(wb)
 
     paragraphs: list[str] = []
+    cur_total = read_records_for_rows(cur_ws, cur_schema, analysis_total_rows(cur_ws))
+    prev_total = read_records_for_rows(prev_ws, prev_schema, analysis_total_rows(prev_ws))
+    apply_promotion_exposure(cur_total, exposure["current"])
+    apply_promotion_exposure(prev_total, exposure["previous"])
     total_text = business_entity_text(
         "整体",
-        read_records_for_rows(cur_ws, cur_schema, analysis_total_rows(cur_ws)),
-        read_records_for_rows(prev_ws, prev_schema, analysis_total_rows(prev_ws)),
+        cur_total,
+        prev_total,
         include_daily_sales,
     )
     if total_text:
@@ -4019,6 +4089,8 @@ def build_business_analysis_text(wb) -> str:
         cur_records = read_records_for_rows(cur_ws, cur_schema, cur_rows)
         prev_records = read_records_for_rows(prev_ws, prev_schema, prev_rows)
         store_label = cell_text(name) or cell_text(code)
+        apply_promotion_exposure(cur_records, exposure["current"], store_label)
+        apply_promotion_exposure(prev_records, exposure["previous"], store_label)
         text = business_entity_text(store_label, cur_records, prev_records, include_daily_sales)
         if text:
             paragraphs.append(text)
