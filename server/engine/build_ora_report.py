@@ -994,6 +994,17 @@ def ensure_delivery_store_rows(ws, stores: list[Store]) -> None:
         insert_at += 1
 
 
+def ensure_delivery_total_row(ws) -> None:
+    _, last_store_row = delivery_row_bounds(ws)
+    total_row = last_store_row + 1
+    if cell_text(ws.cell(total_row, 2).value) == "总计":
+        return
+    if any(ws.cell(total_row, col).value is not None for col in range(1, 18)):
+        ws.insert_rows(total_row)
+    copy_row_style(ws, last_store_row, total_row, 17)
+    ws.cell(total_row, 2).value = "总计"
+
+
 def ensure_report_store_rows(wb, stores: list[Store]) -> None:
     cur = wb[CURRENT_SHEET]
     ensure_section_store_rows(cur, "营业数据", stores, 3, 18, 2, 3, clear_open_col=1)
@@ -1043,7 +1054,9 @@ def ensure_report_store_rows(wb, stores: list[Store]) -> None:
     ensure_titled_store_rows(dist, ["实付区间订单占比"], stores, 24, 39, 2, 1)
     ensure_titled_total_row(dist, "实付区间订单占比")
 
-    ensure_delivery_store_rows(wb["用户体验-配送"], stores)
+    delivery = wb["用户体验-配送"]
+    ensure_delivery_store_rows(delivery, stores)
+    ensure_delivery_total_row(delivery)
 
 
 def build_store_list() -> tuple[list[Store], dict[str, str], dict[str, str]]:
@@ -2868,7 +2881,7 @@ def compute_complaints() -> tuple[dict[str, float], list[dict[str, Any]]]:
     return current_counts, rows
 
 
-def compute_delivery(mt_to_code: dict[str, str], ele_to_code: dict[str, str]) -> tuple[dict[str, float], dict[str, float]]:
+def compute_delivery(mt_to_code: dict[str, str], ele_to_code: dict[str, str]) -> tuple[dict[str, float], dict[str, float], dict[str, int], dict[str, int]]:
     mt = rename_columns_by_alias(
         read_excel("美团平均配送时长ora_自定义报表_2026-06-15_2026-06-21.xlsx"),
         DELIVERY_COLUMNS,
@@ -2878,6 +2891,19 @@ def compute_delivery(mt_to_code: dict[str, str], ele_to_code: dict[str, str]) ->
     mt["_id"] = mt["平台门店ID"].map(norm_id)
     mt["code"] = mt["_id"].map(mt_to_code)
     mt_delivery = {str(code): float(to_num(group["平均配送时长"]).mean()) for code, group in mt[mt["code"].notna()].groupby("code")}
+
+    mt_orders = current_rows(
+        rename_columns_by_alias(read_excel("美团订单数据.xlsx"), MT_ORDER_COLUMNS, source_name="美团订单数据.xlsx", required=["日期"]),
+        "日期",
+    )
+    mt_id_col = next((col for col in ("门店id", "门店ID", "美团门店ID", "平台门店ID") if col in mt_orders.columns), None)
+    if mt_id_col is None:
+        raise KeyError("美团订单数据.xlsx 缺少门店ID")
+    mt_orders = mt_orders[mt_orders["订单状态"].eq("已完成")].copy()
+    if "是否预订单" in mt_orders.columns:
+        mt_orders = mt_orders[mt_orders["是否预订单"].astype(str).eq("否")].copy()
+    mt_orders["code"] = mt_orders[mt_id_col].map(norm_id).map(mt_to_code)
+    mt_counts = {str(code): int(len(group)) for code, group in mt_orders[mt_orders["code"].notna()].groupby("code")}
 
     ele = current_rows(
         rename_columns_by_alias(read_excel("饿了么订单数据.xlsx"), ELE_ORDER_COLUMNS, source_name="饿了么订单数据.xlsx", required=["日期", "门店编号"]),
@@ -2895,7 +2921,8 @@ def compute_delivery(mt_to_code: dict[str, str], ele_to_code: dict[str, str]) ->
     ele["_minutes"] = (ele["_done"] - ele["_accept"]).dt.total_seconds() / 60
     ele = ele[(ele["_minutes"].notna()) & (ele["_minutes"] >= 0)]
     ele_delivery = {str(code): float(group["_minutes"].mean()) for code, group in ele.groupby("code")}
-    return mt_delivery, ele_delivery
+    ele_counts = {str(code): int(len(group)) for code, group in ele.groupby("code")}
+    return mt_delivery, ele_delivery, mt_counts, ele_counts
 
 
 def compact_period_schema(sheet) -> dict[str, dict[str, dict[str, int | None]]] | None:
@@ -4668,7 +4695,7 @@ def write_delivery(wb, prev_wb, mt_delivery, ele_delivery) -> None:
         # Current values are filled by main using ID-to-code maps after this function starts.
 
 
-def fill_delivery_values(wb, prev_wb, mt_delivery, ele_delivery, mt_to_code, ele_to_code) -> None:
+def fill_delivery_values(wb, prev_wb, mt_delivery, ele_delivery, mt_counts, ele_counts, mt_to_code, ele_to_code) -> None:
     ws = wb["用户体验-配送"]
     prev = prev_wb["用户体验-配送"]
     ws.cell(2, 8).value = f"{CURRENT_SHEET}日配送时长"
@@ -4704,6 +4731,47 @@ def fill_delivery_values(wb, prev_wb, mt_delivery, ele_delivery, mt_to_code, ele
         write_delivery_number(row, 15, ele_cur)
         write_delivery_number(row, 16, prev.cell(prev_row, 15).value if prev_row else None)
         write_delivery_number(row, 17, diff(ele_cur, ws.cell(row, 16).value))
+
+    standard_height = ws.row_dimensions[start].height or 33
+    for row in range(start, end + 1):
+        ws.row_dimensions[row].height = standard_height
+        for col in (8, 9, 10, 15, 16, 17):
+            copy_cell_style(ws.cell(start, col), ws.cell(row, col))
+            ws.cell(row, col).number_format = "0.00"
+
+    for area in list(ws.conditional_formatting):
+        columns = {col for cell_range in area.sqref.ranges for col in range(cell_range.min_col, cell_range.max_col + 1)}
+        rules = ws.conditional_formatting._cf_rules[area]
+        if columns <= {10, 17}:
+            del ws.conditional_formatting[str(area.sqref)]
+        elif 7 in columns:
+            retained = [rule for rule in rules if rule.type != "duplicateValues"]
+            if retained:
+                ws.conditional_formatting._cf_rules[area] = retained
+            else:
+                del ws.conditional_formatting[str(area.sqref)]
+    green_fill = PatternFill(fill_type="solid", fgColor="D9EAD3")
+    red_fill = PatternFill(fill_type="solid", fgColor="F4CCCC")
+    for col in (10, 17):
+        area = f"{get_column_letter(col)}{start}:{get_column_letter(col)}{end}"
+        ws.conditional_formatting.add(area, CellIsRule(operator="lessThan", formula=["0"], fill=green_fill))
+        ws.conditional_formatting.add(area, CellIsRule(operator="greaterThan", formula=["0"], fill=red_fill))
+
+    def weighted_average(values: dict[str, float], counts: dict[str, int]) -> float | None:
+        items = [(value, counts.get(code, 0)) for code, value in values.items() if value > 0 and math.isfinite(value)]
+        return safe_div(sum(value * count for value, count in items), sum(count for _, count in items))
+
+    total_row = end + 1
+    if cell_text(ws.cell(total_row, 2).value) == "总计":
+        prev_total_row = find_label_row(prev, "总计", None, 2)
+        for current_col, prior_col, delta_col, values, counts in (
+            (8, 9, 10, mt_delivery, mt_counts),
+            (15, 16, 17, ele_delivery, ele_counts),
+        ):
+            current = weighted_average(values, counts)
+            prior = prev.cell(prev_total_row, current_col).value if prev_total_row else None
+            for col, value in ((current_col, current), (prior_col, prior), (delta_col, diff(current, prior))):
+                write_delivery_number(total_row, col, value)
 
 
 def copy_previous_week_to_previous_sheet(wb, prev_wb, prev_wb_format) -> None:
@@ -5658,7 +5726,7 @@ def main() -> None:
     prev_wb_format = load_workbook(PREVIOUS, data_only=False, read_only=True)
     single_rows, pkg_rows, prev_single_qty, prev_pkg_qty, new_packages = compute_products(prev_wb, totals["biz_days"] or PERIOD_DAYS)
     complaints, complaint_top = compute_complaints()
-    mt_delivery, ele_delivery = compute_delivery(mt_to_code, ele_to_code)
+    mt_delivery, ele_delivery, mt_delivery_counts, ele_delivery_counts = compute_delivery(mt_to_code, ele_to_code)
 
     wb = load_workbook(TEMPLATE)
     ensure_current_sheet(wb)
@@ -5670,7 +5738,7 @@ def main() -> None:
     write_distance_and_paid(wb, prev_wb, distance, paid, stores)
     write_products(wb, prev_wb, single_rows, pkg_rows, prev_single_qty, prev_pkg_qty, totals["biz_days"] or PERIOD_DAYS, new_packages)
     write_complaints(wb, prev_wb, complaints, complaint_top)
-    fill_delivery_values(wb, prev_wb, mt_delivery, ele_delivery, mt_to_code, ele_to_code)
+    fill_delivery_values(wb, prev_wb, mt_delivery, ele_delivery, mt_delivery_counts, ele_delivery_counts, mt_to_code, ele_to_code)
     write_business_analysis(wb)
     write_email_content_sheet(wb)
     refresh_period_labels(wb)
